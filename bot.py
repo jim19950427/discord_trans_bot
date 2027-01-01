@@ -1873,51 +1873,6 @@ async def _retry_missing_channels(cluster: dict, guild_id: int) -> tuple[list[in
     return succeeded, failed
 
 
-async def _do_retranslate(parent_ch_id: int, msg_id: int, cluster: dict, guild_id: int) -> str | None:
-    """Re-translate a specific message and edit it in place. Returns new text or None."""
-    guild_channels = _guild_channels_for(parent_ch_id)
-    if parent_ch_id not in guild_channels:
-        return None
-    info = guild_channels[parent_ch_id]
-    source_ch = cluster["source_ch"]
-    source_text = cluster["contents"].get(source_ch, "")
-    source_lang = AUTO_SOURCE_LANGUAGE
-    target_lang = info["lang"]
-    if source_lang == target_lang or not source_text:
-        return None
-    webhook_url = info.get("webhook_url")
-    if not webhook_url:
-        return None
-
-    guild_glossary = get_guild_glossary(guild_id, _glossary_data)
-    guild_subs = get_guild_substitutions(guild_id, _substitutions_data)
-    outcome = await asyncio.to_thread(
-        translate_text_with_status, source_text, source_lang, target_lang,
-        guild_glossary, guild_subs, False,
-    )
-    translated = outcome.text
-    if not outcome.provider_succeeded or not translated:
-        log_event(f"[retranslate] ({source_lang}->{target_lang}) translation failed msg={msg_id}")
-        return None
-    # Compare with what the copy shows now, not with the source: a correct
-    # result can equal the source (an emoji-only message, a copy in the
-    # source's own language) and still repair a copy that was mangled.
-    if translated.strip() == cluster["contents"].get(parent_ch_id, "").strip():
-        log_event(f"[retranslate] ({source_lang}->{target_lang}) unchanged msg={msg_id}")
-        return None
-
-    prefix = cluster.get("prefixes", {}).get(parent_ch_id, "")
-    full_content = f"{prefix}\n{translated}" if prefix else translated
-    try:
-        await _edit_message_parts(webhook_url, msg_id, parent_ch_id, cluster, full_content)
-        cluster["contents"][parent_ch_id] = translated
-        log_event(f"[retranslate] ({source_lang}->{target_lang}) updated msg={msg_id}")
-        return translated
-    except Exception as e:
-        log_event(f"[retranslate] edit failed msg={msg_id}: {e}")
-        return None
-
-
 def _untranslated_copies(cluster: dict) -> list[int]:
     """Mirror channels whose delivered text is still the untranslated source
     (what a provider outage leaves behind). Copies whose destination matches
@@ -2590,39 +2545,26 @@ async def retranslate_context_menu(interaction: discord.Interaction, message: di
     # failed on the original forward) — the cluster is shared across copies.
     backfilled, still_missing = await _retry_missing_channels(cluster, guild_id)
 
-    # Find parent_ch_id for this message in the cluster
-    parent_ch_id: int | None = None
-    for pid, mid in cluster["channels"].items():
-        if mid == message.id:
-            parent_ch_id = pid
-            break
-    if parent_ch_id is None:
-        await interaction.followup.send(
-            await _ui_msg(uid, "無法找到此訊息對應的頻道。"), ephemeral=True
-        )
-        return
+    # Like 🔄: re-translate every channel's copy, whichever copy (the source
+    # included) the menu was used on.
+    updated, failed = await _retranslate_all_copies(cluster, guild_id)
+    log_event(f"[retranslate] menu on msg={message.id} updated={updated} failed={failed}")
 
-    if parent_ch_id == cluster["source_ch"]:
-        if backfilled:
-            names = "、".join(f"<#{c}>" for c in backfilled)
-            await interaction.followup.send(f"已補發到：{names}", ephemeral=True)
-        elif still_missing:
-            names = "、".join(f"<#{c}>" for c in still_missing)
-            await interaction.followup.send(f"補發失敗：{names}", ephemeral=True)
-        else:
-            await interaction.followup.send(
-                await _ui_msg(uid, "此訊息是原文，無法重新翻譯。"), ephemeral=True
-            )
-        return
-
-    translated = await _do_retranslate(parent_ch_id, message.id, cluster, guild_id)
-    if translated:
-        note = f"（另補發到：{'、'.join(f'<#{c}>' for c in backfilled)}）" if backfilled else ""
-        await interaction.followup.send(await _ui_msg(uid, "已重新翻譯。") + note, ephemeral=True)
+    if cluster.get("raw_forward"):
+        text = await _ui_msg(uid, "此訊息使用原文模式（\\），不會翻譯。")
+    elif updated:
+        text = await _ui_msg(uid, f"已重新翻譯 {updated} 個頻道。")
+        if failed:
+            text += " " + await _ui_msg(uid, f"{failed} 個頻道失敗，可稍後再試。")
+    elif failed:
+        text = await _ui_msg(uid, "重新翻譯失敗，請稍後再試。")
     else:
-        await interaction.followup.send(
-            await _ui_msg(uid, "重新翻譯失敗，或翻譯結果與原文相同。"), ephemeral=True
-        )
+        text = await _ui_msg(uid, "所有頻道的翻譯都已是最新。")
+    if backfilled:
+        text += f"\n已補發到：{'、'.join(f'<#{c}>' for c in backfilled)}"
+    if still_missing:
+        text += f"\n補發失敗：{'、'.join(f'<#{c}>' for c in still_missing)}"
+    await interaction.followup.send(text, ephemeral=True)
 
 
 @bot.tree.context_menu(name="翻譯此訊息")
