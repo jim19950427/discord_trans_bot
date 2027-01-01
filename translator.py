@@ -320,10 +320,19 @@ def _build_target_plan(
     text = _MENTION_RE.sub("", text).strip()
     plan.mentions = mentions
 
-    # Apply pre-translation substitutions (e.g. aliases / euphemisms)
+    # Apply pre-translation substitutions (e.g. aliases / euphemisms). Custom
+    # emoji are masked first: a term that is a substring of an emoji's name or
+    # numeric ID would break its syntax, the emoji would then not be extracted
+    # below, and the provider would translate the mangled remains. \x00 is the
+    # mask, so any stray one in the input (never rendered by Discord) is dropped.
     if substitutions:
+        text = text.replace("\x00", "")
+        protected = _CUSTOM_EMOJI_RE.findall(text)
+        text = _CUSTOM_EMOJI_RE.sub("\x00", text)
         for src_term, replacement in substitutions.items():
             text = re.sub(re.escape(src_term), replacement, text, flags=re.IGNORECASE)
+        restore = iter(protected)
+        text = re.sub("\x00", lambda _m: next(restore, ""), text)
 
     # Pull out custom Discord emojis so translation providers never see their syntax.
     emojis = _CUSTOM_EMOJI_RE.findall(text)
