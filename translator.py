@@ -79,6 +79,8 @@ _UNICODE_EMOJI_RE = re.compile(
 )
 # URLs are preserved verbatim rather than sent to the translation provider.
 _URL_RE = re.compile(r"https?://\S+")
+# Spans a pre-translation substitution must never rewrite.
+_SUBSTITUTION_PROTECT_RE = re.compile(f"{_CUSTOM_EMOJI_RE.pattern}|{_URL_RE.pattern}")
 # Matches any real word character (letters/digits from any script, incl. CJK)
 _HAS_WORD_RE = re.compile(r"\w", re.UNICODE)
 # Script hints for short mixed-language messages where provider auto-detection
@@ -321,16 +323,24 @@ def _build_target_plan(
     plan.mentions = mentions
 
     # Apply pre-translation substitutions (e.g. aliases / euphemisms). Custom
-    # emoji are masked first: a term that is a substring of an emoji's name or
-    # numeric ID would break its syntax, the emoji would then not be extracted
-    # below, and the provider would translate the mangled remains. \x00 is the
-    # mask, so any stray one in the input (never rendered by Discord) is dropped.
+    # emoji and URLs are masked first: a term inside an emoji's numeric ID or a
+    # URL would break it (the "484" -> "是不是" rule once produced
+    # <:name:1588119是不是776980630> and .../p/1是不是5), and a broken emoji
+    # escapes extraction below and gets translated. Terms match like glossary
+    # terms (_term_pattern): ASCII terms only as whole words/numbers, so "484"
+    # leaves "1484" alone; CJK terms as substrings. \x00 is the mask, so any
+    # stray one in the input (never rendered by Discord) is dropped.
     if substitutions:
         text = text.replace("\x00", "")
-        protected = _CUSTOM_EMOJI_RE.findall(text)
-        text = _CUSTOM_EMOJI_RE.sub("\x00", text)
+        protected: list[str] = []
+
+        def _mask(match: re.Match) -> str:
+            protected.append(match.group(0))
+            return "\x00"
+
+        text = _SUBSTITUTION_PROTECT_RE.sub(_mask, text)
         for src_term, replacement in substitutions.items():
-            text = re.sub(re.escape(src_term), replacement, text, flags=re.IGNORECASE)
+            text = _term_pattern(src_term).sub(lambda _m, r=replacement: r, text)
         restore = iter(protected)
         text = re.sub("\x00", lambda _m: next(restore, ""), text)
 
