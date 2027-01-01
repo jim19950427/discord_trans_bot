@@ -243,37 +243,70 @@ def test_reaction_repairs_mangled_copies_of_an_emoji_only_message(env, monkeypat
     assert cluster["contents"][2] == EMOJI
 
 
-def _menu_env(monkeypatch, env, outcome):
-    logged = []
-    monkeypatch.setattr(bot_module, "log_event", lambda msg, **kw: logged.append(msg))
-    monkeypatch.setattr(
-        bot_module, "translate_text_with_status",
-        lambda text, src, dest, g=None, s=None, use_cache=True: outcome(text),
+def _menu_env(monkeypatch, env):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    _feedback_env(monkeypatch, env)
+
+    async def plain(uid, text):
+        return text
+
+    monkeypatch.setattr(bot_module, "_ui_msg", plain)
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=55), guild_id=7,
+        response=SimpleNamespace(defer=AsyncMock()),
+        followup=SimpleNamespace(send=AsyncMock()),
     )
-    return logged
+    return interaction
 
 
-def test_context_menu_repairs_a_mangled_emoji_only_copy(env, monkeypatch):
+def _menu(interaction, cluster, ch_id):
+    from types import SimpleNamespace
+    _register(cluster)
+    message = SimpleNamespace(id=cluster["channels"][ch_id])
+    run(bot_module.retranslate_context_menu.callback(interaction, message))
+    return interaction.followup.send.await_args.args[0]
+
+
+def test_context_menu_repairs_every_copy_of_an_emoji_only_message(env, monkeypatch):
     edits, _ = env
-    logged = _menu_env(monkeypatch, env, lambda text: TranslationOutcome(text, True))
+    interaction = _menu_env(monkeypatch, env)
+    monkeypatch.setattr(
+        bot_module, "translate_many_with_status",
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, True) for t in targets},
+    )
     cluster = _cluster(_sid(0.1), {1: EMOJI, 2: MANGLED, 3: MANGLED})
 
-    result = run(bot_module._do_retranslate(2, cluster["channels"][2], cluster, 7))
+    reply = _menu(interaction, cluster, 2)
 
-    assert result == EMOJI
-    assert edits == [(2, cluster["channels"][2], EMOJI)]
-    assert any("updated" in m for m in logged)
+    assert sorted(ch for ch, _, _ in edits) == [2, 3]
+    assert cluster["contents"] == {1: EMOJI, 2: EMOJI, 3: EMOJI}
+    assert "2 個頻道" in reply
 
 
-def test_context_menu_logs_unchanged_and_failed_results(env, monkeypatch):
+def test_context_menu_on_the_source_copy_retranslates_the_mirrors(env, monkeypatch):
     edits, _ = env
-    cluster = _cluster(_sid(0.1), {1: "hello", 2: "hello", 3: "hello"})
+    interaction = _menu_env(monkeypatch, env)
+    cluster = _cluster(_sid(0.1), {1: "你好", 2: "x", 3: "y"})
 
-    logged = _menu_env(monkeypatch, env, lambda text: TranslationOutcome(text, True))
-    assert run(bot_module._do_retranslate(2, cluster["channels"][2], cluster, 7)) is None
-    assert any("unchanged" in m for m in logged)
+    _menu(interaction, cluster, 1)
 
-    logged = _menu_env(monkeypatch, env, lambda text: TranslationOutcome(text, False))
-    assert run(bot_module._do_retranslate(2, cluster["channels"][2], cluster, 7)) is None
-    assert any("translation failed" in m for m in logged)
+    assert sorted(ch for ch, _, _ in edits) == [2, 3]
+
+
+def test_context_menu_reports_up_to_date_and_failures(env, monkeypatch):
+    edits, _ = env
+    interaction = _menu_env(monkeypatch, env)
+    monkeypatch.setattr(
+        bot_module, "translate_many_with_status",
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, True) for t in targets},
+    )
+    assert "最新" in _menu(interaction, _cluster(_sid(0.2), {1: "hi", 2: "hi", 3: "hi"}), 2)
+
+    monkeypatch.setattr(
+        bot_module, "translate_many_with_status",
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, False) for t in targets},
+    )
+    assert "失敗" in _menu(interaction, _cluster(_sid(0.1), {1: "你好", 2: "你好", 3: "你好"}), 2)
     assert edits == []
