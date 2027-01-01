@@ -1928,10 +1928,32 @@ def _untranslated_copies(cluster: dict) -> list[int]:
 async def _retranslate_untranslated(cluster: dict, guild_id: int) -> tuple[int, int]:
     """Re-translate every untranslated copy of one cluster in a single batch
     and edit them in place. Returns (updated, failed)."""
+    return await _retranslate_copies(cluster, guild_id, _untranslated_copies(cluster))
+
+
+async def _retranslate_all_copies(cluster: dict, guild_id: int) -> tuple[int, int]:
+    """Re-translate every mirror of a message, bypassing the cache (the point
+    of a manual re-translate is a fresh result). Raw-forward (`\\`) messages
+    are left alone, since their author asked for no translation."""
+    if cluster.get("raw_forward"):
+        return 0, 0
+    source_ch = cluster["source_ch"]
+    mirrors = [ch_id for ch_id in cluster["channels"] if ch_id != source_ch]
+    return await _retranslate_copies(cluster, guild_id, mirrors, use_cache=False)
+
+
+async def _retranslate_copies(
+    cluster: dict, guild_id: int, channel_ids: list[int], use_cache: bool = True
+) -> tuple[int, int]:
+    """Translate the source once for the given mirror channels and edit each
+    copy in place, keeping its reply prefix. Only provider-successful text
+    that differs from the source is written. Returns (updated, failed)."""
     source_ch = cluster["source_ch"]
     source_text = cluster["contents"].get(source_ch, "")
+    if not source_text or not has_translatable_content(source_text):
+        return 0, 0
     group = _guild_channels_for(source_ch)
-    targets = [ch for ch in _untranslated_copies(cluster) if group.get(ch, {}).get("webhook_url")]
+    targets = [ch for ch in channel_ids if group.get(ch, {}).get("webhook_url")]
     if not targets:
         return 0, 0
     outcomes = await asyncio.to_thread(
@@ -1940,6 +1962,7 @@ async def _retranslate_untranslated(cluster: dict, guild_id: int) -> tuple[int, 
         [normalize_lang(group[ch]["lang"]) for ch in targets],
         get_guild_glossary(guild_id, _glossary_data),
         get_guild_substitutions(guild_id, _substitutions_data),
+        use_cache,
     )
     updated = failed = 0
     for ch_id in targets:
@@ -2006,7 +2029,8 @@ async def _bulk_retranslate(guild_id: int, since: float) -> dict:
 
 
 async def _handle_feedback(payload: discord.RawReactionActionEvent, cluster: dict) -> None:
-    """Re-translate the message for the channel where 🔄 was reacted."""
+    """Re-translate every channel's copy of the message 🔄 was reacted on —
+    one reaction on any copy (the source included) fixes them all."""
     react_ch_id = payload.channel_id
     thread_channels = cluster.get("thread_channels", {})
     parent_ch_id = react_ch_id
@@ -2029,20 +2053,18 @@ async def _handle_feedback(payload: discord.RawReactionActionEvent, cluster: dic
     # backfill applies regardless of which channel triggered the reaction.
     await _retry_missing_channels(cluster, guild_id)
 
-    msg_id = cluster["channels"].get(parent_ch_id)
-    if not msg_id:
-        return
-
-    translated = await _do_retranslate(parent_ch_id, msg_id, cluster, guild_id)
-    if not translated:
+    updated, failed = await _retranslate_all_copies(cluster, guild_id)
+    log_event(
+        f"[retranslate] 🔄 on msg={payload.message_id} updated={updated} failed={failed}"
+    )
+    if not updated:
         return
 
     # Remove the 🔄 reaction so user can trigger again if needed
-    actual_ch_id = thread_channels.get(parent_ch_id, parent_ch_id)
-    ch = bot.get_channel(actual_ch_id)
+    ch = bot.get_channel(payload.channel_id)
     if ch:
         try:
-            msg = await ch.fetch_message(msg_id)
+            msg = await ch.fetch_message(payload.message_id)
             await msg.remove_reaction(FEEDBACK_EMOJI, discord.Object(id=payload.user_id))
         except Exception:
             pass
