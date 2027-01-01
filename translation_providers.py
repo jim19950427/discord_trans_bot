@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 import uuid
@@ -12,6 +13,25 @@ import requests
 
 
 SUPPORTED_PROVIDERS = ("azure", "libretranslate")
+
+# LibreTranslate's language detector labels Chinese as Japanese ("ja"): the
+# result is an echo for ja (unchanged_response) and nonsense for every other
+# target ("這個活動什麼時候開始？" -> "How to Start Crawling"). Han text with no
+# kana or Hangul is therefore sent to it with source zh-TW instead of auto.
+_HAN_RE = re.compile("[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f]")
+_KANA_RE = re.compile("[\u3040-\u30ff\u31f0-\u31ff]")
+_HANGUL_RE = re.compile("[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]")
+
+
+def _libretranslate_source(text: str, source: str) -> str:
+    if (
+        source.lower() == "auto"
+        and _HAN_RE.search(text)
+        and not _KANA_RE.search(text)
+        and not _HANGUL_RE.search(text)
+    ):
+        return "zh-TW"
+    return source
 _CANONICAL_CODES = {
     "auto": "auto",
     "en": "en",
@@ -457,13 +477,14 @@ class TranslationProviderChain:
         )
 
     def _libretranslate_translate(self, text: str, source: str, target: str) -> str:
+        effective_source = _libretranslate_source(text, source)
         try:
             with self._libre_slots:
                 response = self._post(
                     f"{self.settings.libretranslate_url}/translate",
                     json={
                         "q": text,
-                        "source": map_language(source, "libretranslate"),
+                        "source": map_language(effective_source, "libretranslate"),
                         "target": map_language(target, "libretranslate"),
                         "format": "text",
                     },
@@ -479,15 +500,16 @@ class TranslationProviderChain:
             raise ProviderError("invalid_json", type(exc).__name__) from exc
         translated = _response_text(payload, "libretranslate")
         if source.lower() == "auto" and translated.strip() == text.strip():
-            detected = payload.get("detectedLanguage")
-            detected_code = (
-                detected.get("language") if isinstance(detected, dict) else None
-            )
+            # An echo is only a valid result when the text is already in the
+            # target language: judged by our own Chinese inference when it
+            # applied, otherwise by LibreTranslate's detected language.
             target_code = map_language(target, "libretranslate")
-            if (
-                not isinstance(detected_code, str)
-                or detected_code.lower() != target_code.lower()
-            ):
+            if effective_source != source:
+                source_code = map_language(effective_source, "libretranslate")
+            else:
+                detected = payload.get("detectedLanguage")
+                source_code = detected.get("language") if isinstance(detected, dict) else None
+            if not isinstance(source_code, str) or source_code.lower() != target_code.lower():
                 raise ProviderError("unchanged_response")
         return translated
 

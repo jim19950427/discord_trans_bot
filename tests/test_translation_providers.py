@@ -729,3 +729,42 @@ def test_default_transport_reuses_one_session_per_thread(monkeypatch):
     with ThreadPoolExecutor(max_workers=1) as pool:
         pool.submit(chain.translate, "c", "en", "fr").result()
     assert len(sessions) == 2  # a different thread gets its own session
+
+
+# LibreTranslate's detector labels Chinese as Japanese, so Han-only text is
+# sent with an explicit Traditional Chinese source.
+
+def _libre_chain(post):
+    return TranslationProviderChain(make_settings(provider_order=("libretranslate",)), post=post)
+
+
+@pytest.mark.parametrize("text", ["這個活動什麼時候開始？", "大家好", "我晚点上线"])
+def test_libre_sends_han_only_text_with_zt_source(text):
+    post = Mock(return_value=FakeResponse(payload={"translatedText": "When does it start"}))
+
+    assert _libre_chain(post).translate(text, "auto", "en") == "When does it start"
+    assert post.call_args.kwargs["json"]["source"] == "zt"
+
+
+@pytest.mark.parametrize("text", ["今夜一緒にボスを倒しましょう", "오늘 밤 보스 잡자", "hello there"])
+def test_libre_keeps_auto_for_kana_hangul_and_latin(text):
+    post = Mock(return_value=FakeResponse(payload={"translatedText": "translated"}))
+
+    _libre_chain(post).translate(text, "auto", "en")
+
+    assert post.call_args.kwargs["json"]["source"] == "auto"
+
+
+def test_libre_explicit_source_is_not_overridden():
+    post = Mock(return_value=FakeResponse(payload={"translatedText": "こんにちは"}))
+
+    _libre_chain(post).translate("你好", "ja", "en")
+
+    assert post.call_args.kwargs["json"]["source"] == "ja"
+
+
+def test_libre_echo_of_inferred_chinese_is_a_failure_except_into_chinese():
+    echo = Mock(side_effect=lambda url, json, timeout: FakeResponse(payload={"translatedText": json["q"]}))
+
+    assert _libre_chain(echo).translate("集合了嗎", "auto", "ja") is None
+    assert _libre_chain(echo).translate("集合了嗎", "auto", "zh-TW") == "集合了嗎"
