@@ -14,7 +14,6 @@ from dotenv import load_dotenv
 from translator import (
     TranslationOutcome,
     translate_text,
-    translate_text_nocache,
     translate_text_with_status,
     translate_many_with_status,
     get_translation_status,
@@ -1892,10 +1891,19 @@ async def _do_retranslate(parent_ch_id: int, msg_id: int, cluster: dict, guild_i
 
     guild_glossary = get_guild_glossary(guild_id, _glossary_data)
     guild_subs = get_guild_substitutions(guild_id, _substitutions_data)
-    translated = await asyncio.to_thread(
-        translate_text_nocache, source_text, source_lang, target_lang, guild_glossary, guild_subs
+    outcome = await asyncio.to_thread(
+        translate_text_with_status, source_text, source_lang, target_lang,
+        guild_glossary, guild_subs, False,
     )
-    if not translated or translated.strip() == source_text.strip():
+    translated = outcome.text
+    if not outcome.provider_succeeded or not translated:
+        log_event(f"[retranslate] ({source_lang}->{target_lang}) translation failed msg={msg_id}")
+        return None
+    # Compare with what the copy shows now, not with the source: a correct
+    # result can equal the source (an emoji-only message, a copy in the
+    # source's own language) and still repair a copy that was mangled.
+    if translated.strip() == cluster["contents"].get(parent_ch_id, "").strip():
+        log_event(f"[retranslate] ({source_lang}->{target_lang}) unchanged msg={msg_id}")
         return None
 
     prefix = cluster.get("prefixes", {}).get(parent_ch_id, "")
@@ -1947,10 +1955,12 @@ async def _retranslate_copies(
 ) -> tuple[int, int]:
     """Translate the source once for the given mirror channels and edit each
     copy in place, keeping its reply prefix. Only provider-successful text
-    that differs from the source is written. Returns (updated, failed)."""
+    that differs from what the copy shows now is written — it may equal the
+    source (emoji-only message, copy in the source's language) and still
+    repair a mangled copy. Returns (updated, failed)."""
     source_ch = cluster["source_ch"]
     source_text = cluster["contents"].get(source_ch, "")
-    if not source_text or not has_translatable_content(source_text):
+    if not source_text:
         return 0, 0
     group = _guild_channels_for(source_ch)
     targets = [ch for ch in channel_ids if group.get(ch, {}).get("webhook_url")]
@@ -1973,7 +1983,7 @@ async def _retranslate_copies(
         outcome = outcomes.get(normalize_lang(group[ch_id]["lang"]))
         if (
             outcome is None or not outcome.provider_succeeded or not outcome.text
-            or outcome.text.strip() == source_text.strip()
+            or outcome.text.strip() == cluster["contents"].get(ch_id, "").strip()
         ):
             if outcome is None or not outcome.provider_succeeded:
                 failed += 1

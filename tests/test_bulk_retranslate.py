@@ -219,3 +219,61 @@ def test_reaction_does_not_translate_a_raw_forward(env, monkeypatch):
     run(bot_module._handle_feedback(_payload(2, cluster["channels"][2]), cluster))
 
     assert edits == [] and calls == []
+
+
+# ---- results equal to the source still repair mangled copies ----------------
+
+EMOJI = "<:crywatermelon:1588119484776980630>"
+MANGLED = "<:crywatermelon:1588119是不是776980630>"
+
+
+def test_reaction_repairs_mangled_copies_of_an_emoji_only_message(env, monkeypatch):
+    edits, _ = env
+    _feedback_env(monkeypatch, env)
+    # The real pipeline forwards an emoji-only message verbatim (success, no provider call).
+    monkeypatch.setattr(
+        bot_module, "translate_many_with_status",
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, True) for t in targets},
+    )
+    cluster = _cluster(_sid(0.1), {1: EMOJI, 2: MANGLED, 3: EMOJI})
+
+    run(bot_module._handle_feedback(_payload(2, cluster["channels"][2]), cluster))
+
+    assert edits == [(2, cluster["channels"][2], EMOJI)], "only the mangled copy is rewritten"
+    assert cluster["contents"][2] == EMOJI
+
+
+def _menu_env(monkeypatch, env, outcome):
+    logged = []
+    monkeypatch.setattr(bot_module, "log_event", lambda msg, **kw: logged.append(msg))
+    monkeypatch.setattr(
+        bot_module, "translate_text_with_status",
+        lambda text, src, dest, g=None, s=None, use_cache=True: outcome(text),
+    )
+    return logged
+
+
+def test_context_menu_repairs_a_mangled_emoji_only_copy(env, monkeypatch):
+    edits, _ = env
+    logged = _menu_env(monkeypatch, env, lambda text: TranslationOutcome(text, True))
+    cluster = _cluster(_sid(0.1), {1: EMOJI, 2: MANGLED, 3: MANGLED})
+
+    result = run(bot_module._do_retranslate(2, cluster["channels"][2], cluster, 7))
+
+    assert result == EMOJI
+    assert edits == [(2, cluster["channels"][2], EMOJI)]
+    assert any("updated" in m for m in logged)
+
+
+def test_context_menu_logs_unchanged_and_failed_results(env, monkeypatch):
+    edits, _ = env
+    cluster = _cluster(_sid(0.1), {1: "hello", 2: "hello", 3: "hello"})
+
+    logged = _menu_env(monkeypatch, env, lambda text: TranslationOutcome(text, True))
+    assert run(bot_module._do_retranslate(2, cluster["channels"][2], cluster, 7)) is None
+    assert any("unchanged" in m for m in logged)
+
+    logged = _menu_env(monkeypatch, env, lambda text: TranslationOutcome(text, False))
+    assert run(bot_module._do_retranslate(2, cluster["channels"][2], cluster, 7)) is None
+    assert any("translation failed" in m for m in logged)
+    assert edits == []
