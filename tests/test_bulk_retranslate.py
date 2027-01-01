@@ -42,7 +42,7 @@ def env(monkeypatch):
 
     monkeypatch.setattr(bot_module.asyncio, "sleep", no_sleep)
 
-    def fake_translate(text, targets, glossary=None, subs=None):
+    def fake_translate(text, targets, glossary=None, subs=None, use_cache=True):
         calls.append(list(targets))
         return {t: TranslationOutcome(f"{text}-{t}", True) for t in targets}
 
@@ -96,7 +96,7 @@ def test_provider_failure_counts_as_failed_and_leaves_the_copy(env, monkeypatch)
     edits, _ = env
     monkeypatch.setattr(
         bot_module, "translate_many_with_status",
-        lambda text, targets, g=None, s=None: {t: TranslationOutcome(text, False) for t in targets},
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, False) for t in targets},
     )
     cluster = _cluster(_sid(0.5), {1: "你好", 2: "你好", 3: "你好"})
     _register(cluster)
@@ -112,7 +112,7 @@ def test_same_language_copy_is_not_edited(env, monkeypatch):
     edits, _ = env
     monkeypatch.setattr(
         bot_module, "translate_many_with_status",
-        lambda text, targets, g=None, s=None: {t: TranslationOutcome(text, True) for t in targets},
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, True) for t in targets},
     )
     cluster = _cluster(_sid(0.5), {1: "hello", 2: "hello", 3: "hello"})
     _register(cluster)
@@ -140,3 +140,82 @@ def test_edit_failure_is_counted_and_does_not_stop_other_copies(env, monkeypatch
     assert edits == [3]
     assert cluster["contents"][2] == "你好"
     assert stats == {"messages": 1, "updated": 1, "failed": 1}
+
+
+# ---- 🔄 re-translates every copy ---------------------------------------------
+
+def _feedback_env(monkeypatch, env):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    fetched = SimpleNamespace(remove_reaction=AsyncMock())
+    channel = SimpleNamespace(fetch_message=AsyncMock(return_value=fetched))
+    monkeypatch.setattr(bot_module.bot, "get_channel", lambda _id: channel)
+    monkeypatch.setattr(type(bot_module.bot), "guilds", property(lambda self: [SimpleNamespace(id=7)]))
+
+    async def no_missing(cluster, guild_id):
+        return [], []
+
+    monkeypatch.setattr(bot_module, "_retry_missing_channels", no_missing)
+    return fetched
+
+
+def _payload(channel_id, message_id):
+    from types import SimpleNamespace
+    return SimpleNamespace(channel_id=channel_id, message_id=message_id, user_id=55)
+
+
+def test_one_reaction_retranslates_every_mirror_without_cache(env, monkeypatch):
+    edits, _ = env
+    fetched = _feedback_env(monkeypatch, env)
+    seen = {}
+
+    def fake_translate(text, targets, glossary=None, subs=None, use_cache=True):
+        seen["targets"], seen["use_cache"] = list(targets), use_cache
+        return {t: TranslationOutcome(f"{text}-{t}", True) for t in targets}
+
+    monkeypatch.setattr(bot_module, "translate_many_with_status", fake_translate)
+    # Mirrors already "translated" (e.g. mangled) — a manual 🔄 still redoes them.
+    cluster = _cluster(_sid(0.1), {1: "你好", 2: "broken", 3: "壊れた"})
+
+    run(bot_module._handle_feedback(_payload(2, cluster["channels"][2]), cluster))
+
+    assert seen == {"targets": ["en", "ja"], "use_cache": False}
+    assert sorted(ch for ch, _, _ in edits) == [2, 3]
+    assert cluster["contents"] == {1: "你好", 2: "你好-en", 3: "你好-ja"}
+    fetched.remove_reaction.assert_awaited_once()
+
+
+def test_reaction_on_the_source_copy_also_fixes_all_mirrors(env, monkeypatch):
+    edits, _ = env
+    _feedback_env(monkeypatch, env)
+    cluster = _cluster(_sid(0.1), {1: "你好", 2: "x", 3: "y"})
+
+    run(bot_module._handle_feedback(_payload(1, cluster["channels"][1]), cluster))
+
+    assert sorted(ch for ch, _, _ in edits) == [2, 3]
+
+
+def test_reaction_is_kept_when_nothing_could_be_updated(env, monkeypatch):
+    edits, _ = env
+    fetched = _feedback_env(monkeypatch, env)
+    monkeypatch.setattr(
+        bot_module, "translate_many_with_status",
+        lambda text, targets, g=None, s=None, c=True: {t: TranslationOutcome(text, False) for t in targets},
+    )
+    cluster = _cluster(_sid(0.1), {1: "你好", 2: "你好", 3: "你好"})
+
+    run(bot_module._handle_feedback(_payload(2, cluster["channels"][2]), cluster))
+
+    assert edits == []
+    fetched.remove_reaction.assert_not_awaited()
+
+
+def test_reaction_does_not_translate_a_raw_forward(env, monkeypatch):
+    edits, calls = env
+    _feedback_env(monkeypatch, env)
+    cluster = _cluster(_sid(0.1), {1: "raw", 2: "raw", 3: "raw"}, raw_forward=True)
+
+    run(bot_module._handle_feedback(_payload(2, cluster["channels"][2]), cluster))
+
+    assert edits == [] and calls == []
